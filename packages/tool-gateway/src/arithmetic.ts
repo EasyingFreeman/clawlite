@@ -1,4 +1,4 @@
-import type { Tool } from "../../protocol/src/index.ts";
+import type { ToolDefinition, ToolManifest } from "../../protocol/src/index.ts";
 import { HarnessError } from "../../protocol/src/index.ts";
 
 export interface NumberPair {
@@ -25,28 +25,50 @@ function validateNumberPair(input: unknown): NumberPair {
   return { a: input.a, b: input.b };
 }
 
-export function createAddTool(): Tool<NumberPair, number> {
+function manifest(id: string, description: string): ToolManifest {
   return {
-    name: "add",
+    id,
     version: "1.0.0",
+    description,
+    inputSchema: {
+      type: "object",
+      properties: { a: { type: "number" }, b: { type: "number" } },
+      required: ["a", "b"],
+      additionalProperties: false,
+    },
     effect: "read",
-    validate: validateNumberPair,
-    async execute(input, context) {
-      context.signal.throwIfAborted();
-      return input.a + input.b;
+    risk: "low",
+    idempotency: "intrinsic",
+    capabilities: [],
+    timeoutMs: 1_000,
+    maxResultBytes: 256,
+    supportsCancellation: true,
+    replay: "recordable",
+  };
+}
+
+export function createAddTool(): ToolDefinition<NumberPair, number> {
+  return {
+    manifest: manifest("add", "Add two finite numbers"),
+    implementation: {
+      validate: validateNumberPair,
+      async execute(input, context) {
+        context.signal.throwIfAborted();
+        return input.a + input.b;
+      },
     },
   };
 }
 
-export function createMultiplyTool(): Tool<NumberPair, number> {
+export function createMultiplyTool(): ToolDefinition<NumberPair, number> {
   return {
-    name: "multiply",
-    version: "1.0.0",
-    effect: "read",
-    validate: validateNumberPair,
-    async execute(input, context) {
-      context.signal.throwIfAborted();
-      return input.a * input.b;
+    manifest: manifest("multiply", "Multiply two finite numbers"),
+    implementation: {
+      validate: validateNumberPair,
+      async execute(input, context) {
+        context.signal.throwIfAborted();
+        return input.a * input.b;
+      },
     },
   };
 }

@@ -9,15 +9,16 @@ import type {
   RunResult,
   RunStatus,
   ToolObservation,
+  ToolOutcomeCode,
 } from "../../protocol/src/index.ts";
 import { HarnessError } from "../../protocol/src/index.ts";
-import type { ToolRegistry } from "../../tool-gateway/src/registry.ts";
+import type { ToolGateway } from "../../tool-gateway/src/gateway.ts";
 import type { RunStore } from "./store.ts";
 
 export interface PreparedRun {
   runId: string;
   model: ModelAdapter;
-  tools: ToolRegistry;
+  toolGateway: ToolGateway;
   budget: RunBudget;
   signal: AbortSignal;
   clock: Clock;
@@ -34,10 +35,22 @@ function errorCode(error: unknown): ErrorCode {
   return "tool_failed";
 }
 
+function outcomeErrorCode(code: ToolOutcomeCode): ErrorCode {
+  switch (code) {
+    case "cancelled":
+      return "aborted";
+    case "invalid_arguments":
+      return "invalid_tool_arguments";
+    case "timeout":
+      return "tool_timeout";
+    case "internal":
+      return "tool_failed";
+  }
+}
+
 export async function runAgent(input: PreparedRun): Promise<RunResult> {
   const observations: ToolObservation[] = [];
   const completedCallIds = new Set<string>();
-  const startedCallIds = new Set<string>();
   const metrics: RunMetrics = { steps: 0, modelCalls: 0, toolCalls: 0 };
   const startedAt = input.clock.now();
 
@@ -101,7 +114,11 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
       type: "model.decision",
       kind: decision.kind,
       ...(decision.kind === "tool_call"
-        ? { callId: decision.callId, name: decision.name }
+        ? {
+            callId: decision.callId,
+            name: decision.name,
+            ...(decision.version === undefined ? {} : { version: decision.version }),
+          }
         : {}),
     });
 
@@ -116,64 +133,105 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
         type: "tool.rejected",
         callId: decision.callId,
         name: decision.name,
+        ...(decision.version === undefined ? {} : { version: decision.version }),
         error: "duplicate_call_id",
       });
       return finish("failed", undefined, "duplicate_call_id");
     }
 
-    let toolName = decision.name;
+    let prepared;
     try {
       if (metrics.toolCalls >= input.budget.maxToolCalls) {
         throw new HarnessError("budget_exceeded", "Tool call budget exceeded");
       }
-      const tool = input.tools.resolve(decision.name);
-      toolName = tool.name;
-      const args = tool.validate(decision.args);
-      await emit({ type: "tool.started", callId: decision.callId, name: tool.name });
-      startedCallIds.add(decision.callId);
-      metrics.toolCalls += 1;
-      const result = await tool.execute(args, {
+      prepared = input.toolGateway.prepare({
+        name: decision.name,
+        ...(decision.version === undefined ? {} : { version: decision.version }),
+        args: decision.args,
+      });
+    } catch (error) {
+      const code = errorCode(error);
+      await emit({
+        type: "tool.rejected",
+        callId: decision.callId,
+        name: decision.name,
+        ...(decision.version === undefined ? {} : { version: decision.version }),
+        error: code,
+      });
+      return finish(code === "aborted" ? "cancelled" : "failed", undefined, code);
+    }
+
+    await emit({
+      type: "tool.started",
+      callId: decision.callId,
+      name: prepared.manifest.id,
+      version: prepared.manifest.version,
+      fingerprint: prepared.fingerprint,
+    });
+    metrics.toolCalls += 1;
+
+    let outcome;
+    try {
+      outcome = await input.toolGateway.execute(prepared, {
         runId: input.runId,
         callId: decision.callId,
         signal: input.signal,
       });
-      input.signal.throwIfAborted();
+    } catch {
       await emit({
-        type: "tool.completed",
+        type: "tool.failed",
         callId: decision.callId,
-        name: tool.name,
-        result,
+        name: prepared.manifest.id,
+        version: prepared.manifest.version,
+        fingerprint: prepared.fingerprint,
+        error: "tool_failed",
       });
-      completedCallIds.add(decision.callId);
-      observations.push({ callId: decision.callId, name: tool.name, result });
-      const committedEvents = await input.store.read(input.runId);
-      await emit({
-        type: "checkpoint.saved",
-        committedSequence: committedEvents.length,
-      });
-    } catch (error) {
-      const code = errorCode(error);
-      const wasStarted = startedCallIds.has(decision.callId);
-      if (wasStarted) {
-        await emit(
-          code === "aborted"
-            ? { type: "tool.cancelled", callId: decision.callId, name: toolName }
-            : {
-                type: "tool.failed",
-                callId: decision.callId,
-                name: toolName,
-                error: code,
-              },
-        );
+      return finish("failed", undefined, "tool_failed");
+    }
+
+    if (!outcome.ok) {
+      const code = outcomeErrorCode(outcome.code);
+      if (outcome.code === "cancelled") {
+        await emit({
+          type: "tool.cancelled",
+          callId: decision.callId,
+          name: prepared.manifest.id,
+          version: prepared.manifest.version,
+          fingerprint: prepared.fingerprint,
+        });
       } else {
         await emit({
-          type: "tool.rejected",
+          type: "tool.failed",
           callId: decision.callId,
-          name: toolName,
+          name: prepared.manifest.id,
+          version: prepared.manifest.version,
+          fingerprint: prepared.fingerprint,
           error: code,
         });
       }
       return finish(code === "aborted" ? "cancelled" : "failed", undefined, code);
     }
+
+    await emit({
+      type: "tool.completed",
+      callId: decision.callId,
+      name: prepared.manifest.id,
+      version: prepared.manifest.version,
+      fingerprint: prepared.fingerprint,
+      result: outcome.data,
+    });
+    completedCallIds.add(decision.callId);
+    observations.push({
+      callId: decision.callId,
+      name: prepared.manifest.id,
+      version: prepared.manifest.version,
+      fingerprint: prepared.fingerprint,
+      result: outcome.data,
+    });
+    const committedEvents = await input.store.read(input.runId);
+    await emit({
+      type: "checkpoint.saved",
+      committedSequence: committedEvents.length,
+    });
   }
 }

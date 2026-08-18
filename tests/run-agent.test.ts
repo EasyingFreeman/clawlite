@@ -1,16 +1,74 @@
 import { describe, expect, it, vi } from "vitest";
 import { FakeClock, ScriptedModel } from "../packages/core/src/fakes.ts";
+import type { PreparedRun } from "../packages/core/src/run-agent.ts";
 import { runAgent } from "../packages/core/src/run-agent.ts";
 import { InMemoryRunStore } from "../packages/core/src/store.ts";
 import { assertValidTrace, diagnoseTrace } from "../packages/core/src/trace-doctor.ts";
-import type { Tool } from "../packages/protocol/src/index.ts";
+import type {
+  ModelDecision,
+  ToolDefinition,
+  ToolManifest,
+} from "../packages/protocol/src/index.ts";
 import { HarnessError } from "../packages/protocol/src/index.ts";
 import {
   createAddTool,
   createMultiplyTool,
 } from "../packages/tool-gateway/src/arithmetic.ts";
+import { ToolGateway } from "../packages/tool-gateway/src/gateway.ts";
 import { ToolRegistry } from "../packages/tool-gateway/src/registry.ts";
 import { arithmeticScenario } from "../scenarios/arithmetic-happy-path.ts";
+
+function manifest(
+  id: string,
+  overrides: Partial<ToolManifest> = {},
+): ToolManifest {
+  return {
+    id,
+    version: "1.0.0",
+    description: `Test tool ${id}`,
+    inputSchema: { type: "object" },
+    effect: "read",
+    risk: "low",
+    idempotency: "intrinsic",
+    capabilities: [],
+    timeoutMs: 1_000,
+    maxResultBytes: 1_024,
+    supportsCancellation: true,
+    replay: "recordable",
+    ...overrides,
+  };
+}
+
+function gateway(...definitions: ToolDefinition[]): ToolGateway {
+  const registry = new ToolRegistry();
+  for (const definition of definitions) {
+    registry.register(definition);
+  }
+  return new ToolGateway(registry);
+}
+
+function preparedRun(
+  runId: string,
+  script: readonly ModelDecision[],
+  toolGateway: ToolGateway,
+  signal = new AbortController().signal,
+): PreparedRun {
+  const clock = new FakeClock();
+  return {
+    runId,
+    model: new ScriptedModel(script),
+    toolGateway,
+    budget: {
+      maxSteps: 8,
+      maxModelCalls: 8,
+      maxToolCalls: 8,
+      maxWallTimeMs: 10_000,
+    },
+    signal,
+    clock,
+    store: new InMemoryRunStore(clock),
+  };
+}
 
 describe("runAgent", () => {
   it("completes a two-tool task", async () => {
@@ -32,6 +90,14 @@ describe("runAgent", () => {
       "model.decision",
       "run.completed",
     ]);
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.started",
+        name: "add",
+        version: "1.0.0",
+        fingerprint: expect.stringMatching(/^sha256:/),
+      }),
+    );
     expect(() => assertValidTrace(result.events)).not.toThrow();
   });
 
@@ -63,26 +129,30 @@ describe("runAgent", () => {
   it("does not call the next tool after abort", async () => {
     const controller = new AbortController();
     const multiply = createMultiplyTool();
-    const multiplyExecute = vi.fn(multiply.execute);
-    const abortingAdd: Tool<{ a: number; b: number }, number> = {
-      name: "add",
-      version: "1.0.0",
-      effect: "read",
-      validate(input) {
-        return input as { a: number; b: number };
-      },
-      async execute() {
-        controller.abort();
-        controller.signal.throwIfAborted();
-        return 5;
+    const multiplyExecute = vi.fn(multiply.implementation.execute);
+    const abortingAdd: ToolDefinition<{ a: number; b: number }, number> = {
+      manifest: createAddTool().manifest,
+      implementation: {
+        validate(input) {
+          return input as { a: number; b: number };
+        },
+        async execute(_input, context) {
+          controller.abort();
+          context.signal.throwIfAborted();
+          return 5;
+        },
       },
     };
-    const tools = new ToolRegistry()
-      .register(abortingAdd)
-      .register({ ...multiply, execute: multiplyExecute });
+    const toolGateway = gateway(abortingAdd, {
+      manifest: multiply.manifest,
+      implementation: {
+        ...multiply.implementation,
+        execute: multiplyExecute,
+      },
+    });
     const result = await runAgent({
       ...arithmeticScenario(),
-      tools,
+      toolGateway,
       signal: controller.signal,
     });
 
@@ -95,33 +165,25 @@ describe("runAgent", () => {
 
   it("rejects a duplicate callId without executing twice", async () => {
     const execute = vi.fn(async ({ a, b }: { a: number; b: number }) => a + b);
-    const add: Tool<{ a: number; b: number }, number> = {
-      name: "add",
-      version: "1.0.0",
-      effect: "read",
-      validate(input) {
-        return input as { a: number; b: number };
+    const add: ToolDefinition<{ a: number; b: number }, number> = {
+      manifest: manifest("add"),
+      implementation: {
+        validate(input) {
+          return input as { a: number; b: number };
+        },
+        execute,
       },
-      execute,
     };
-    const clock = new FakeClock();
-    const result = await runAgent({
-      runId: "duplicate-call-id",
-      model: new ScriptedModel([
-        { kind: "tool_call", callId: "c1", name: "add", args: { a: 2, b: 3 } },
-        { kind: "tool_call", callId: "c1", name: "add", args: { a: 5, b: 4 } },
-      ]),
-      tools: new ToolRegistry().register(add),
-      budget: {
-        maxSteps: 4,
-        maxModelCalls: 4,
-        maxToolCalls: 4,
-        maxWallTimeMs: 10_000,
-      },
-      signal: new AbortController().signal,
-      clock,
-      store: new InMemoryRunStore(clock),
-    });
+    const result = await runAgent(
+      preparedRun(
+        "duplicate-call-id",
+        [
+          { kind: "tool_call", callId: "c1", name: "add", args: { a: 2, b: 3 } },
+          { kind: "tool_call", callId: "c1", name: "add", args: { a: 5, b: 4 } },
+        ],
+        gateway(add),
+      ),
+    );
 
     expect(result.status).toBe("failed");
     expect(result.error).toBe("duplicate_call_id");
@@ -129,35 +191,25 @@ describe("runAgent", () => {
     expect(() => assertValidTrace(result.events)).not.toThrow();
   });
 
-  it("records a structured tool.failed event", async () => {
-    const failingTool: Tool<{ value: number }, number> = {
-      name: "fail",
-      version: "1.0.0",
-      effect: "read",
-      validate(input) {
-        return input as { value: number };
-      },
-      async execute() {
-        throw new HarnessError("tool_failed", "Injected failure");
+  it("normalizes a thrown tool error into tool.failed", async () => {
+    const failingTool: ToolDefinition<{ value: number }, number> = {
+      manifest: manifest("fail"),
+      implementation: {
+        validate(input) {
+          return input as { value: number };
+        },
+        async execute() {
+          throw new HarnessError("tool_failed", "Injected failure");
+        },
       },
     };
-    const clock = new FakeClock();
-    const result = await runAgent({
-      runId: "tool-failure",
-      model: new ScriptedModel([
-        { kind: "tool_call", callId: "c1", name: "fail", args: { value: 1 } },
-      ]),
-      tools: new ToolRegistry().register(failingTool),
-      budget: {
-        maxSteps: 2,
-        maxModelCalls: 2,
-        maxToolCalls: 2,
-        maxWallTimeMs: 10_000,
-      },
-      signal: new AbortController().signal,
-      clock,
-      store: new InMemoryRunStore(clock),
-    });
+    const result = await runAgent(
+      preparedRun(
+        "tool-failure",
+        [{ kind: "tool_call", callId: "c1", name: "fail", args: { value: 1 } }],
+        gateway(failingTool),
+      ),
+    );
 
     expect(result.status).toBe("failed");
     expect(result.error).toBe("tool_failed");
@@ -166,23 +218,13 @@ describe("runAgent", () => {
   });
 
   it("records an unknown tool as a structured rejection", async () => {
-    const clock = new FakeClock();
-    const result = await runAgent({
-      runId: "unknown-tool",
-      model: new ScriptedModel([
-        { kind: "tool_call", callId: "c1", name: "missing", args: {} },
-      ]),
-      tools: new ToolRegistry(),
-      budget: {
-        maxSteps: 2,
-        maxModelCalls: 2,
-        maxToolCalls: 2,
-        maxWallTimeMs: 10_000,
-      },
-      signal: new AbortController().signal,
-      clock,
-      store: new InMemoryRunStore(clock),
-    });
+    const result = await runAgent(
+      preparedRun(
+        "unknown-tool",
+        [{ kind: "tool_call", callId: "c1", name: "missing", args: {} }],
+        gateway(),
+      ),
+    );
 
     expect(result.status).toBe("failed");
     expect(result.error).toBe("unknown_tool");
@@ -199,28 +241,20 @@ describe("runAgent", () => {
   });
 
   it("records invalid arguments without starting the tool", async () => {
-    const clock = new FakeClock();
-    const result = await runAgent({
-      runId: "invalid-arguments",
-      model: new ScriptedModel([
-        {
-          kind: "tool_call",
-          callId: "c1",
-          name: "add",
-          args: { a: "2", b: 3 },
-        },
-      ]),
-      tools: new ToolRegistry().register(createAddTool()),
-      budget: {
-        maxSteps: 2,
-        maxModelCalls: 2,
-        maxToolCalls: 2,
-        maxWallTimeMs: 10_000,
-      },
-      signal: new AbortController().signal,
-      clock,
-      store: new InMemoryRunStore(clock),
-    });
+    const result = await runAgent(
+      preparedRun(
+        "invalid-arguments",
+        [
+          {
+            kind: "tool_call",
+            callId: "c1",
+            name: "add",
+            args: { a: "2", b: 3 },
+          },
+        ],
+        gateway(createAddTool()),
+      ),
+    );
 
     expect(result.status).toBe("failed");
     expect(result.error).toBe("invalid_tool_arguments");
@@ -234,6 +268,159 @@ describe("runAgent", () => {
       }),
     );
     expect(() => assertValidTrace(result.events)).not.toThrow();
+  });
+
+  it("rejects an unknown requested tool version", async () => {
+    const result = await runAgent(
+      preparedRun(
+        "unknown-version",
+        [
+          {
+            kind: "tool_call",
+            callId: "c1",
+            name: "add",
+            version: "2.0.0",
+            args: { a: 2, b: 3 },
+          },
+        ],
+        gateway(createAddTool()),
+      ),
+    );
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("unknown_tool_version");
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.rejected",
+        name: "add",
+        version: "2.0.0",
+        error: "unknown_tool_version",
+      }),
+    );
+  });
+
+  it("requires a version when multiple versions are registered", () => {
+    const versionOne = createAddTool();
+    const versionTwo: ToolDefinition = {
+      manifest: { ...versionOne.manifest, version: "2.0.0" },
+      implementation: versionOne.implementation,
+    };
+    const toolGateway = gateway(versionOne, versionTwo);
+
+    expect(() =>
+      toolGateway.prepare({ name: "add", args: { a: 2, b: 3 } }),
+    ).toThrow(expect.objectContaining({ code: "tool_version_required" }));
+  });
+
+  it("rejects duplicate id and version registration", () => {
+    const registry = new ToolRegistry().register(createAddTool());
+
+    expect(() => registry.register(createAddTool())).toThrow(
+      expect.objectContaining({ code: "duplicate_tool_registration" }),
+    );
+  });
+
+  it("generates the same fingerprint for canonical argument order", () => {
+    const toolGateway = gateway(createAddTool());
+    const first = toolGateway.prepare({ name: "add", args: { a: 2, b: 3 } });
+    const second = toolGateway.prepare({ name: "add", args: { b: 3, a: 2 } });
+
+    expect(first.fingerprint).toBe(second.fingerprint);
+    expect(first.fingerprint).toMatch(/^sha256:[a-f0-9]{64}$/);
+  });
+
+  it("returns timeout with distinct retryability semantics", async () => {
+    const slow: ToolDefinition<unknown, never> = {
+      manifest: manifest("slow", {
+        timeoutMs: 5,
+        idempotency: "keyed",
+      }),
+      implementation: {
+        validate(input) {
+          return input;
+        },
+        async execute(_input, context) {
+          return new Promise<never>((_resolve, reject) => {
+            context.signal.addEventListener(
+              "abort",
+              () => reject(context.signal.reason),
+              { once: true },
+            );
+          });
+        },
+      },
+    };
+    const toolGateway = gateway(slow);
+    const prepared = toolGateway.prepare({ name: "slow", args: {} });
+    const outcome = await toolGateway.execute(prepared, {
+      runId: "timeout",
+      callId: "c1",
+      signal: new AbortController().signal,
+    });
+
+    expect(outcome).toMatchObject({
+      ok: false,
+      code: "timeout",
+      retryable: true,
+      safeToRetry: false,
+    });
+  });
+
+  it("maps a gateway timeout to a stable run error", async () => {
+    const slow: ToolDefinition<unknown, never> = {
+      manifest: manifest("slow", { timeoutMs: 5 }),
+      implementation: {
+        validate(input) {
+          return input;
+        },
+        async execute(_input, context) {
+          return new Promise<never>((_resolve, reject) => {
+            context.signal.addEventListener(
+              "abort",
+              () => reject(context.signal.reason),
+              { once: true },
+            );
+          });
+        },
+      },
+    };
+    const result = await runAgent(
+      preparedRun(
+        "timeout-run",
+        [{ kind: "tool_call", callId: "c1", name: "slow", args: {} }],
+        gateway(slow),
+      ),
+    );
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("tool_timeout");
+    expect(result.events).toContainEqual(
+      expect.objectContaining({ type: "tool.failed", error: "tool_timeout" }),
+    );
+    expect(() => assertValidTrace(result.events)).not.toThrow();
+  });
+
+  it("normalizes a non-JSON tool result into an internal outcome", async () => {
+    const malformed: ToolDefinition<unknown, undefined> = {
+      manifest: manifest("malformed"),
+      implementation: {
+        validate(input) {
+          return input;
+        },
+        async execute() {
+          return undefined;
+        },
+      },
+    };
+    const toolGateway = gateway(malformed);
+    const prepared = toolGateway.prepare({ name: "malformed", args: {} });
+    const outcome = await toolGateway.execute(prepared, {
+      runId: "malformed",
+      callId: "c1",
+      signal: new AbortController().signal,
+    });
+
+    expect(outcome).toMatchObject({ ok: false, code: "internal" });
   });
 
   it("lets the Store own sequence assignment and terminal protection", async () => {

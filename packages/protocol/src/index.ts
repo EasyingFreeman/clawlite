@@ -4,10 +4,14 @@ export type ErrorCode =
   | "aborted"
   | "budget_exceeded"
   | "duplicate_call_id"
+  | "duplicate_tool_registration"
   | "invalid_tool_arguments"
   | "store_invariant_violation"
   | "tool_failed"
-  | "unknown_tool";
+  | "tool_timeout"
+  | "tool_version_required"
+  | "unknown_tool"
+  | "unknown_tool_version";
 
 export class HarnessError extends Error {
   readonly code: ErrorCode;
@@ -24,13 +28,21 @@ export class HarnessError extends Error {
 }
 
 export type ModelDecision =
-  | { kind: "tool_call"; callId: string; name: string; args: unknown }
+  | {
+      kind: "tool_call";
+      callId: string;
+      name: string;
+      version?: string;
+      args: unknown;
+    }
   | { kind: "final"; text: string }
   | { kind: "yield"; reason: string };
 
 export interface ToolObservation {
   callId: string;
   name: string;
+  version: string;
+  fingerprint: string;
   result: unknown;
 }
 
@@ -49,13 +61,53 @@ export interface ToolContext {
   signal: AbortSignal;
 }
 
-export interface Tool<I = unknown, O = unknown> {
-  name: string;
+export interface ToolManifest {
+  id: string;
   version: string;
-  effect: "read" | "write" | "external_commit";
+  description: string;
+  inputSchema: Readonly<Record<string, unknown>>;
+  effect: "read" | "local_write" | "external_commit";
+  risk: "low" | "medium" | "high" | "critical";
+  idempotency: "intrinsic" | "keyed" | "none";
+  capabilities: readonly string[];
+  timeoutMs: number;
+  maxResultBytes: number;
+  supportsCancellation: boolean;
+  replay: "recordable" | "stub_only" | "live_only";
+}
+
+export interface ToolImplementation<I = unknown, O = unknown> {
   validate(input: unknown): I;
   execute(input: I, context: ToolContext): Promise<O>;
 }
+
+export interface ToolDefinition<I = unknown, O = unknown> {
+  manifest: ToolManifest;
+  implementation: ToolImplementation<I, O>;
+}
+
+export type ToolOutcomeCode =
+  | "cancelled"
+  | "internal"
+  | "invalid_arguments"
+  | "timeout";
+
+export interface ToolOutcomeMeta {
+  toolId: string;
+  version: string;
+  fingerprint: string;
+}
+
+export type ToolOutcome<T = unknown> =
+  | { ok: true; data: T; meta: ToolOutcomeMeta }
+  | {
+      ok: false;
+      code: ToolOutcomeCode;
+      retryable: boolean;
+      safeToRetry: boolean;
+      message: string;
+      meta: ToolOutcomeMeta;
+    };
 
 export interface RunBudget {
   maxSteps: number;
@@ -76,12 +128,45 @@ export type HarnessEvent =
       kind: ModelDecision["kind"];
       callId?: string;
       name?: string;
+      version?: string;
     })
-  | (EventBase & { type: "tool.started"; callId: string; name: string })
-  | (EventBase & { type: "tool.completed"; callId: string; name: string; result: unknown })
-  | (EventBase & { type: "tool.failed"; callId: string; name: string; error: ErrorCode })
-  | (EventBase & { type: "tool.cancelled"; callId: string; name: string })
-  | (EventBase & { type: "tool.rejected"; callId: string; name: string; error: ErrorCode })
+  | (EventBase & {
+      type: "tool.started";
+      callId: string;
+      name: string;
+      version: string;
+      fingerprint: string;
+    })
+  | (EventBase & {
+      type: "tool.completed";
+      callId: string;
+      name: string;
+      version: string;
+      fingerprint: string;
+      result: unknown;
+    })
+  | (EventBase & {
+      type: "tool.failed";
+      callId: string;
+      name: string;
+      version: string;
+      fingerprint: string;
+      error: ErrorCode;
+    })
+  | (EventBase & {
+      type: "tool.cancelled";
+      callId: string;
+      name: string;
+      version: string;
+      fingerprint: string;
+    })
+  | (EventBase & {
+      type: "tool.rejected";
+      callId: string;
+      name: string;
+      version?: string;
+      error: ErrorCode;
+    })
   | (EventBase & { type: "checkpoint.saved"; committedSequence: number })
   | (EventBase & {
       type: "run.completed";
