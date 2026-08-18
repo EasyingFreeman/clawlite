@@ -1,0 +1,31 @@
+import { FakeClock, ScriptedModel } from "../packages/core/src/fakes.ts";
+import type { PreparedRun } from "../packages/core/src/run-agent.ts";
+import {
+  createAddTool,
+  createMultiplyTool,
+} from "../packages/tool-gateway/src/arithmetic.ts";
+import { ToolRegistry } from "../packages/tool-gateway/src/registry.ts";
+
+export function arithmeticScenario(
+  overrides: Partial<Pick<PreparedRun, "budget" | "signal">> = {},
+): PreparedRun {
+  const tools = new ToolRegistry().register(createAddTool()).register(createMultiplyTool());
+  return {
+    runId: "arithmetic-happy-path",
+    model: new ScriptedModel([
+      { kind: "tool_call", callId: "c1", name: "add", args: { a: 2, b: 3 } },
+      { kind: "tool_call", callId: "c2", name: "multiply", args: { a: 5, b: 4 } },
+      { kind: "final", text: "20" },
+    ]),
+    tools,
+    budget: {
+      maxSteps: 8,
+      maxModelCalls: 8,
+      maxToolCalls: 4,
+      maxWallTimeMs: 10_000,
+    },
+    signal: new AbortController().signal,
+    clock: new FakeClock(),
+    ...overrides,
+  };
+}
