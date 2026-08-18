@@ -5,6 +5,7 @@ export type ErrorCode =
   | "budget_exceeded"
   | "duplicate_call_id"
   | "invalid_tool_arguments"
+  | "store_invariant_violation"
   | "tool_failed"
   | "unknown_tool";
 
@@ -80,6 +81,7 @@ export type HarnessEvent =
   | (EventBase & { type: "tool.completed"; callId: string; name: string; result: unknown })
   | (EventBase & { type: "tool.failed"; callId: string; name: string; error: ErrorCode })
   | (EventBase & { type: "tool.cancelled"; callId: string; name: string })
+  | (EventBase & { type: "tool.rejected"; callId: string; name: string; error: ErrorCode })
   | (EventBase & { type: "checkpoint.saved"; committedSequence: number })
   | (EventBase & {
       type: "run.completed";

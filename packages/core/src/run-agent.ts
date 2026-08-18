@@ -1,7 +1,6 @@
 import type {
   Clock,
   ErrorCode,
-  HarnessEvent,
   HarnessEventInput,
   ModelAdapter,
   ModelDecision,
@@ -13,6 +12,7 @@ import type {
 } from "../../protocol/src/index.ts";
 import { HarnessError } from "../../protocol/src/index.ts";
 import type { ToolRegistry } from "../../tool-gateway/src/registry.ts";
+import type { RunStore } from "./store.ts";
 
 export interface PreparedRun {
   runId: string;
@@ -21,6 +21,7 @@ export interface PreparedRun {
   budget: RunBudget;
   signal: AbortSignal;
   clock: Clock;
+  store: RunStore;
 }
 
 function errorCode(error: unknown): ErrorCode {
@@ -34,24 +35,29 @@ function errorCode(error: unknown): ErrorCode {
 }
 
 export async function runAgent(input: PreparedRun): Promise<RunResult> {
-  const events: HarnessEvent[] = [];
   const observations: ToolObservation[] = [];
   const completedCallIds = new Set<string>();
+  const startedCallIds = new Set<string>();
   const metrics: RunMetrics = { steps: 0, modelCalls: 0, toolCalls: 0 };
   const startedAt = input.clock.now();
 
-  const emit = (event: HarnessEventInput): void => {
-    events.push({ ...event, sequence: events.length + 1, ts: input.clock.now() } as HarnessEvent);
+  const emit = async (event: HarnessEventInput): Promise<void> => {
+    await input.store.append(input.runId, event);
   };
 
-  const finish = (status: RunStatus, output?: string, error?: ErrorCode): RunResult => {
+  const finish = async (
+    status: RunStatus,
+    output?: string,
+    error?: ErrorCode,
+  ): Promise<RunResult> => {
     const terminalEvent: HarnessEventInput = {
       type: "run.completed",
       status,
       ...(output === undefined ? {} : { output }),
       ...(error === undefined ? {} : { error }),
     };
-    emit(terminalEvent);
+    await emit(terminalEvent);
+    const events = await input.store.read(input.runId);
     return {
       runId: input.runId,
       status,
@@ -73,7 +79,7 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
     }
   };
 
-  emit({ type: "run.started", runId: input.runId });
+  await emit({ type: "run.started", runId: input.runId });
 
   while (true) {
     let decision: ModelDecision;
@@ -91,7 +97,7 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
       return finish(code === "aborted" ? "cancelled" : "failed", undefined, code);
     }
 
-    emit({
+    await emit({
       type: "model.decision",
       kind: decision.kind,
       ...(decision.kind === "tool_call"
@@ -106,6 +112,12 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
       return finish("suspended", decision.reason);
     }
     if (completedCallIds.has(decision.callId)) {
+      await emit({
+        type: "tool.rejected",
+        callId: decision.callId,
+        name: decision.name,
+        error: "duplicate_call_id",
+      });
       return finish("failed", undefined, "duplicate_call_id");
     }
 
@@ -117,7 +129,8 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
       const tool = input.tools.resolve(decision.name);
       toolName = tool.name;
       const args = tool.validate(decision.args);
-      emit({ type: "tool.started", callId: decision.callId, name: tool.name });
+      await emit({ type: "tool.started", callId: decision.callId, name: tool.name });
+      startedCallIds.add(decision.callId);
       metrics.toolCalls += 1;
       const result = await tool.execute(args, {
         runId: input.runId,
@@ -125,7 +138,7 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
         signal: input.signal,
       });
       input.signal.throwIfAborted();
-      emit({
+      await emit({
         type: "tool.completed",
         callId: decision.callId,
         name: tool.name,
@@ -133,14 +146,16 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
       });
       completedCallIds.add(decision.callId);
       observations.push({ callId: decision.callId, name: tool.name, result });
-      emit({ type: "checkpoint.saved", committedSequence: events.length });
+      const committedEvents = await input.store.read(input.runId);
+      await emit({
+        type: "checkpoint.saved",
+        committedSequence: committedEvents.length,
+      });
     } catch (error) {
       const code = errorCode(error);
-      const wasStarted = events.some(
-        (event) => event.type === "tool.started" && event.callId === decision.callId,
-      );
+      const wasStarted = startedCallIds.has(decision.callId);
       if (wasStarted) {
-        emit(
+        await emit(
           code === "aborted"
             ? { type: "tool.cancelled", callId: decision.callId, name: toolName }
             : {
@@ -150,6 +165,13 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
                 error: code,
               },
         );
+      } else {
+        await emit({
+          type: "tool.rejected",
+          callId: decision.callId,
+          name: toolName,
+          error: code,
+        });
       }
       return finish(code === "aborted" ? "cancelled" : "failed", undefined, code);
     }
