@@ -8,6 +8,7 @@ import type {
 import { HarnessError } from "../../protocol/src/index.ts";
 import { canonicalizeJson, fingerprintToolCall } from "./fingerprint.ts";
 import type { ToolRegistry } from "./registry.ts";
+import type { ArtifactStore, ResultRedactor } from "./result-boundary.ts";
 
 export interface ToolProposal {
   name: string;
@@ -20,6 +21,11 @@ export interface PreparedToolCall {
   args: unknown;
   fingerprint: string;
   definition: ToolDefinition;
+}
+
+export interface ToolGatewayDependencies {
+  artifactStore: ArtifactStore;
+  redactor: ResultRedactor;
 }
 
 class ToolInterruption extends Error {
@@ -51,15 +57,19 @@ function failure(
       toolId: call.manifest.id,
       version: call.manifest.version,
       fingerprint: call.fingerprint,
+      resultBytes: 0,
+      redactions: 0,
     },
   };
 }
 
 export class ToolGateway {
   private readonly registry: ToolRegistry;
+  private readonly dependencies: ToolGatewayDependencies;
 
-  constructor(registry: ToolRegistry) {
+  constructor(registry: ToolRegistry, dependencies: ToolGatewayDependencies) {
     this.registry = registry;
+    this.dependencies = dependencies;
   }
 
   prepare(proposal: ToolProposal): PreparedToolCall {
@@ -110,8 +120,13 @@ export class ToolGateway {
         }),
         interruption,
       ]);
+      let canonicalResult: string;
+      let redactions: number;
       try {
         canonicalizeJson(data);
+        const redacted = this.dependencies.redactor.redact(data);
+        canonicalResult = canonicalizeJson(redacted.value);
+        redactions = redacted.redactions;
       } catch {
         return failure(
           call,
@@ -119,13 +134,33 @@ export class ToolGateway {
           "Tool returned a non-JSON-compatible result",
         );
       }
+      const resultBytes = Buffer.byteLength(canonicalResult, "utf8");
+      const result =
+        resultBytes <= call.manifest.maxResultBytes
+          ? {
+              kind: "inline" as const,
+              value: JSON.parse(canonicalResult) as unknown,
+            }
+          : {
+              kind: "artifact" as const,
+              reference: await this.dependencies.artifactStore.write({
+                runId: context.runId,
+                callId: context.callId,
+                toolId: call.manifest.id,
+                version: call.manifest.version,
+                mediaType: "application/json",
+                content: canonicalResult,
+              }),
+            };
       return {
         ok: true,
-        data,
+        result,
         meta: {
           toolId: call.manifest.id,
           version: call.manifest.version,
           fingerprint: call.fingerprint,
+          resultBytes,
+          redactions,
         },
       };
     } catch (error) {

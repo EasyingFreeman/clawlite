@@ -16,6 +16,14 @@ import {
 } from "../packages/tool-gateway/src/arithmetic.ts";
 import { ToolGateway } from "../packages/tool-gateway/src/gateway.ts";
 import { ToolRegistry } from "../packages/tool-gateway/src/registry.ts";
+import {
+  InMemoryArtifactStore,
+  JsonResultRedactor,
+} from "../packages/tool-gateway/src/result-boundary.ts";
+import type {
+  ArtifactStore,
+  ResultRedactor,
+} from "../packages/tool-gateway/src/result-boundary.ts";
 import { arithmeticScenario } from "../scenarios/arithmetic-happy-path.ts";
 
 function manifest(
@@ -39,12 +47,23 @@ function manifest(
   };
 }
 
-function gateway(...definitions: ToolDefinition[]): ToolGateway {
+function gatewayWithBoundary(
+  definitions: readonly ToolDefinition[],
+  artifactStore: ArtifactStore = new InMemoryArtifactStore(),
+  redactor: ResultRedactor = new JsonResultRedactor(),
+): ToolGateway {
   const registry = new ToolRegistry();
   for (const definition of definitions) {
     registry.register(definition);
   }
-  return new ToolGateway(registry);
+  return new ToolGateway(registry, {
+    artifactStore,
+    redactor,
+  });
+}
+
+function gateway(...definitions: ToolDefinition[]): ToolGateway {
+  return gatewayWithBoundary(definitions);
 }
 
 function preparedRun(
@@ -96,6 +115,13 @@ describe("runAgent", () => {
         name: "add",
         version: "1.0.0",
         fingerprint: expect.stringMatching(/^sha256:/),
+      }),
+    );
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.completed",
+        name: "add",
+        result: { kind: "inline", value: 5 },
       }),
     );
     expect(() => assertValidTrace(result.events)).not.toThrow();
@@ -416,6 +442,121 @@ describe("runAgent", () => {
     const prepared = toolGateway.prepare({ name: "malformed", args: {} });
     const outcome = await toolGateway.execute(prepared, {
       runId: "malformed",
+      callId: "c1",
+      signal: new AbortController().signal,
+    });
+
+    expect(outcome).toMatchObject({ ok: false, code: "internal" });
+  });
+
+  it("redacts sensitive fields before returning an inline result", async () => {
+    const credentials = "Bearer " + "sensitive-value-123";
+    const secretTool: ToolDefinition<unknown, unknown> = {
+      manifest: manifest("credentials", { maxResultBytes: 64 }),
+      implementation: {
+        validate(input) {
+          return input;
+        },
+        async execute() {
+          return { authorization: credentials };
+        },
+      },
+    };
+    const toolGateway = gateway(secretTool);
+    const prepared = toolGateway.prepare({ name: "credentials", args: {} });
+    const outcome = await toolGateway.execute(prepared, {
+      runId: "redacted-inline",
+      callId: "c1",
+      signal: new AbortController().signal,
+    });
+
+    expect(outcome).toMatchObject({
+      ok: true,
+      result: {
+        kind: "inline",
+        value: { authorization: "[REDACTED]" },
+      },
+      meta: { redactions: 1 },
+    });
+    expect(JSON.stringify(outcome)).not.toContain(credentials);
+  });
+
+  it("externalizes an oversized redacted result as an artifact reference", async () => {
+    const artifactStore = new InMemoryArtifactStore();
+    const credential = "gh" + "p_" + "a".repeat(24);
+    const largeTool: ToolDefinition<unknown, unknown> = {
+      manifest: manifest("large", { maxResultBytes: 32 }),
+      implementation: {
+        validate(input) {
+          return input;
+        },
+        async execute() {
+          return {
+            token: credential,
+            payload: "x".repeat(128),
+          };
+        },
+      },
+    };
+    const toolGateway = gatewayWithBoundary([largeTool], artifactStore);
+    const result = await runAgent(
+      preparedRun(
+        "artifact-result",
+        [
+          { kind: "tool_call", callId: "c1", name: "large", args: {} },
+          { kind: "final", text: "stored" },
+        ],
+        toolGateway,
+      ),
+    );
+    const completed = result.events.find(
+      (event) => event.type === "tool.completed",
+    );
+
+    expect(completed).toMatchObject({
+      type: "tool.completed",
+      result: {
+        kind: "artifact",
+        reference: {
+          kind: "artifact_reference",
+          mediaType: "application/json",
+          sizeBytes: expect.any(Number),
+          sha256: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+        },
+      },
+    });
+    if (completed?.type !== "tool.completed" || completed.result.kind !== "artifact") {
+      throw new Error("Expected an artifact result");
+    }
+    const stored = artifactStore.read(completed.result.reference.id);
+    expect(stored).toContain('"token":"[REDACTED]"');
+    expect(stored).not.toContain(credential);
+    expect(JSON.stringify(result.events)).not.toContain(credential);
+    expect(JSON.stringify(result.events)).not.toContain("x".repeat(128));
+    expect(() => assertValidTrace(result.events)).not.toThrow();
+  });
+
+  it("normalizes an artifact write failure into an internal outcome", async () => {
+    const artifactStore: ArtifactStore = {
+      async write() {
+        throw new Error("Injected artifact failure");
+      },
+    };
+    const largeTool: ToolDefinition<unknown, string> = {
+      manifest: manifest("large", { maxResultBytes: 8 }),
+      implementation: {
+        validate(input) {
+          return input;
+        },
+        async execute() {
+          return "x".repeat(64);
+        },
+      },
+    };
+    const toolGateway = gatewayWithBoundary([largeTool], artifactStore);
+    const prepared = toolGateway.prepare({ name: "large", args: {} });
+    const outcome = await toolGateway.execute(prepared, {
+      runId: "artifact-failure",
       callId: "c1",
       signal: new AbortController().signal,
     });
