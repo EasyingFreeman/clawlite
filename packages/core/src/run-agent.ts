@@ -161,22 +161,47 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
       return finish(code === "aborted" ? "cancelled" : "failed", undefined, code);
     }
 
+    const toolContext = {
+      runId: input.runId,
+      callId: decision.callId,
+      signal: input.signal,
+    };
+    const authorization = await input.toolGateway.authorize(
+      prepared,
+      toolContext,
+    );
+    if (!authorization.ok) {
+      await emit({
+        type: "tool.rejected",
+        callId: decision.callId,
+        name: prepared.manifest.id,
+        version: prepared.manifest.version,
+        fingerprint: prepared.fingerprint,
+        error: authorization.code,
+      });
+      return finish(
+        authorization.code === "aborted" ? "cancelled" : "failed",
+        undefined,
+        authorization.code,
+      );
+    }
+    const authorized = authorization.call;
+
     await emit({
       type: "tool.started",
       callId: decision.callId,
       name: prepared.manifest.id,
       version: prepared.manifest.version,
       fingerprint: prepared.fingerprint,
+      ...(authorized.approvalId === undefined
+        ? {}
+        : { approvalId: authorized.approvalId }),
     });
     metrics.toolCalls += 1;
 
     let outcome;
     try {
-      outcome = await input.toolGateway.execute(prepared, {
-        runId: input.runId,
-        callId: decision.callId,
-        signal: input.signal,
-      });
+      outcome = await input.toolGateway.execute(authorized, toolContext);
     } catch {
       await emit({
         type: "tool.failed",

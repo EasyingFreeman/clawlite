@@ -10,7 +10,7 @@ Scripted Model -> add(2, 3) -> inline result(5)
                -> final("20")
 ```
 
-The same loop also exercises event ordering, budgets, cancellation, versioned tool resolution, argument validation, timeouts, result redaction, and size-bounded observations.
+The same loop also exercises event ordering, budgets, cancellation, versioned tool resolution, argument validation, pre-execution governance, timeouts, result redaction, and size-bounded observations.
 
 ## Current status
 
@@ -22,12 +22,31 @@ ClawLite currently provides:
 - A versioned Tool Registry with explicit handling for missing, ambiguous, and duplicate versions.
 - Canonical tool-call fingerprints derived from the tool id, version, and JSON arguments.
 - Structured tool outcomes for timeout, cancellation, invalid arguments, and internal failure.
+- Explicit Policy, Approval, and Sandbox ports between validation and execution.
+- Deny-all adapters for every governance port, with no permissive constructor defaults.
+- Pre-execution rejection codes for policy, approval, and sandbox decisions.
 - A result boundary that validates JSON, redacts known credential shapes, and measures the redacted payload in UTF-8 bytes.
 - Inline envelopes for results within `maxResultBytes`.
 - Artifact references for oversized results, backed by an in-memory ArtifactStore in the current scenario.
 - A trace doctor that checks the event stream after a run.
 
-There are 20 automated tests. They run without network access or production credentials.
+There are 26 automated tests. They run without network access or production credentials.
+
+## How a tool call becomes executable
+
+```text
+Model proposal
+  -> version resolution and argument validation
+  -> Policy: allow, deny, or require approval
+  -> Approval when required
+  -> Sandbox preparation
+  -> tool.started
+  -> SandboxSession.execute
+```
+
+`tool.started` is emitted only after all required governance decisions succeed. A rejected call records its fingerprint and does not increment the tool-call metric. Approved calls carry the approval id into the start event.
+
+The arithmetic demo uses an exact allowlist and a deterministic in-process execution fixture. That fixture keeps offline tests reproducible, but it does not provide process, filesystem, or network isolation. The reusable adapters in the Tool Gateway are deny-all.
 
 ## How a tool result crosses the boundary
 
@@ -51,7 +70,7 @@ This is a contract test, not a complete data-loss prevention system. The built-i
 |---|---|
 | `packages/protocol` | Shared decisions, manifests, outcomes, result envelopes, events, errors, budgets, and ports |
 | `packages/core` | Agent Loop, scripted model, Store port, in-memory Store, and trace doctor |
-| `packages/tool-gateway` | Versioned registry, validation, fingerprints, deadlines, cancellation, result boundary, and arithmetic fixtures |
+| `packages/tool-gateway` | Versioned registry, governance ports, validation, fingerprints, deadlines, cancellation, result boundary, and arithmetic fixtures |
 | `apps/cli` | Demo and trace validation commands |
 | `scenarios` | Reproducible runtime fixtures |
 | `tests` | Contract, failure-injection, and end-to-end tests |
@@ -76,15 +95,17 @@ pnpm trace:doctor
 - The Runtime never infers tool state from exception text.
 - Tool versions are resolved explicitly when more than one version exists.
 - Equivalent JSON arguments produce the same fingerprint.
+- A tool implementation cannot run before policy, approval, and sandbox preparation succeed.
+- Missing, thrown, or malformed governance decisions fail closed.
 - Events and observations contain the same bounded, redacted result envelope.
 - Timeout retryability and side-effect safety remain separate decisions.
 - The Store, not the Runtime, assigns event ordering metadata.
 
 ## Deliberate omissions
 
-ClawLite does not yet include a real model, Shell execution, filesystem tools, SQLite, durable artifacts, a policy or approval engine, a sandbox, memory, a user interface, or multi-agent execution.
+ClawLite does not yet include a real model, Shell execution, filesystem tools, SQLite, durable artifacts, production policy rules, an approval interface, a production sandbox, memory, a user interface, or multi-agent execution.
 
-These omissions are part of the build order. The immediate next slice is a default-deny path through policy, approval, and sandbox ports. A later storage slice will add a durable RunStore with checkpoint and resume semantics. Tools with real side effects wait until the governance path can be tested.
+These omissions are part of the build order. The next slice adds checkpoint state and `load(runId)` to the RunStore port, followed by lease and fencing contracts. Tools with real side effects still wait for durable state and a production sandbox.
 
 ## Architecture decisions
 
@@ -92,5 +113,6 @@ These omissions are part of the build order. The immediate next slice is a defau
 - [ADR-002: Store-owned event ordering](docs/adr/0002-store-owned-event-ordering.md)
 - [ADR-003: versioned Tool Gateway contracts](docs/adr/0003-versioned-tool-gateway-contracts.md)
 - [ADR-004: bounded and redacted tool results](docs/adr/0004-bounded-redacted-tool-results.md)
+- [ADR-005: default-deny governance ports](docs/adr/0005-default-deny-governance-ports.md)
 
 Implementation progress and continuation notes are tracked in [GitHub Issue #2](https://github.com/EasyingFreeman/clawlite/issues/2). Development uses stacked draft pull requests so each contract change can be reviewed on top of its direct dependency.
