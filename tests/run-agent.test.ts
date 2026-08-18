@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { FakeClock, ScriptedModel } from "../packages/core/src/fakes.ts";
 import { runAgent } from "../packages/core/src/run-agent.ts";
+import { InMemoryRunStore } from "../packages/core/src/store.ts";
 import { assertValidTrace, diagnoseTrace } from "../packages/core/src/trace-doctor.ts";
 import type { Tool } from "../packages/protocol/src/index.ts";
 import { HarnessError } from "../packages/protocol/src/index.ts";
-import { createMultiplyTool } from "../packages/tool-gateway/src/arithmetic.ts";
+import {
+  createAddTool,
+  createMultiplyTool,
+} from "../packages/tool-gateway/src/arithmetic.ts";
 import { ToolRegistry } from "../packages/tool-gateway/src/registry.ts";
 import { arithmeticScenario } from "../scenarios/arithmetic-happy-path.ts";
 
@@ -100,6 +104,7 @@ describe("runAgent", () => {
       },
       execute,
     };
+    const clock = new FakeClock();
     const result = await runAgent({
       runId: "duplicate-call-id",
       model: new ScriptedModel([
@@ -114,7 +119,8 @@ describe("runAgent", () => {
         maxWallTimeMs: 10_000,
       },
       signal: new AbortController().signal,
-      clock: new FakeClock(),
+      clock,
+      store: new InMemoryRunStore(clock),
     });
 
     expect(result.status).toBe("failed");
@@ -135,6 +141,7 @@ describe("runAgent", () => {
         throw new HarnessError("tool_failed", "Injected failure");
       },
     };
+    const clock = new FakeClock();
     const result = await runAgent({
       runId: "tool-failure",
       model: new ScriptedModel([
@@ -148,13 +155,107 @@ describe("runAgent", () => {
         maxWallTimeMs: 10_000,
       },
       signal: new AbortController().signal,
-      clock: new FakeClock(),
+      clock,
+      store: new InMemoryRunStore(clock),
     });
 
     expect(result.status).toBe("failed");
     expect(result.error).toBe("tool_failed");
     expect(result.events.some((event) => event.type === "tool.failed")).toBe(true);
     expect(() => assertValidTrace(result.events)).not.toThrow();
+  });
+
+  it("records an unknown tool as a structured rejection", async () => {
+    const clock = new FakeClock();
+    const result = await runAgent({
+      runId: "unknown-tool",
+      model: new ScriptedModel([
+        { kind: "tool_call", callId: "c1", name: "missing", args: {} },
+      ]),
+      tools: new ToolRegistry(),
+      budget: {
+        maxSteps: 2,
+        maxModelCalls: 2,
+        maxToolCalls: 2,
+        maxWallTimeMs: 10_000,
+      },
+      signal: new AbortController().signal,
+      clock,
+      store: new InMemoryRunStore(clock),
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("unknown_tool");
+    expect(result.metrics.toolCalls).toBe(0);
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.rejected",
+        callId: "c1",
+        name: "missing",
+        error: "unknown_tool",
+      }),
+    );
+    expect(() => assertValidTrace(result.events)).not.toThrow();
+  });
+
+  it("records invalid arguments without starting the tool", async () => {
+    const clock = new FakeClock();
+    const result = await runAgent({
+      runId: "invalid-arguments",
+      model: new ScriptedModel([
+        {
+          kind: "tool_call",
+          callId: "c1",
+          name: "add",
+          args: { a: "2", b: 3 },
+        },
+      ]),
+      tools: new ToolRegistry().register(createAddTool()),
+      budget: {
+        maxSteps: 2,
+        maxModelCalls: 2,
+        maxToolCalls: 2,
+        maxWallTimeMs: 10_000,
+      },
+      signal: new AbortController().signal,
+      clock,
+      store: new InMemoryRunStore(clock),
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("invalid_tool_arguments");
+    expect(result.events.some((event) => event.type === "tool.started")).toBe(false);
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.rejected",
+        callId: "c1",
+        name: "add",
+        error: "invalid_tool_arguments",
+      }),
+    );
+    expect(() => assertValidTrace(result.events)).not.toThrow();
+  });
+
+  it("lets the Store own sequence assignment and terminal protection", async () => {
+    const store = new InMemoryRunStore(new FakeClock());
+    await store.append("store-invariants", {
+      type: "run.started",
+      runId: "store-invariants",
+    });
+    await store.append("store-invariants", {
+      type: "run.completed",
+      status: "succeeded",
+      output: "done",
+    });
+
+    await expect(
+      store.append("store-invariants", {
+        type: "model.decision",
+        kind: "final",
+      }),
+    ).rejects.toMatchObject({ code: "store_invariant_violation" });
+    const events = await store.read("store-invariants");
+    expect(events.map((event) => event.sequence)).toEqual([1, 2]);
   });
 
   it("detects malformed traces", () => {

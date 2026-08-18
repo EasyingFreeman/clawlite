@@ -20,7 +20,7 @@ pnpm trace:doctor
 ## Boundaries
 
 - `packages/protocol`: decisions, events, errors, budgets, and ports.
-- `packages/core`: deterministic loop, Fake Model, event recorder, and trace doctor.
+- `packages/core`: deterministic loop, Fake Model, Store port, in-memory Store, and trace doctor.
 - `packages/tool-gateway`: registry, validation boundary, and arithmetic fixtures.
 - `apps/cli`: one demo and one trace validation command.
 - `scenarios`: reproducible fixtures.

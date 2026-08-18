@@ -1,5 +1,6 @@
 import { FakeClock, ScriptedModel } from "../packages/core/src/fakes.ts";
 import type { PreparedRun } from "../packages/core/src/run-agent.ts";
+import { InMemoryRunStore } from "../packages/core/src/store.ts";
 import {
   createAddTool,
   createMultiplyTool,
@@ -10,6 +11,7 @@ export function arithmeticScenario(
   overrides: Partial<Pick<PreparedRun, "budget" | "signal">> = {},
 ): PreparedRun {
   const tools = new ToolRegistry().register(createAddTool()).register(createMultiplyTool());
+  const clock = new FakeClock();
   return {
     runId: "arithmetic-happy-path",
     model: new ScriptedModel([
@@ -25,7 +27,8 @@ export function arithmeticScenario(
       maxWallTimeMs: 10_000,
     },
     signal: new AbortController().signal,
-    clock: new FakeClock(),
+    clock,
+    store: new InMemoryRunStore(clock),
     ...overrides,
   };
 }
