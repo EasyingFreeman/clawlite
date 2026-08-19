@@ -19,11 +19,11 @@ M0 的 Tool Registry 把名称、版本、副作用、校验和执行函数放�
 
 ## Decision
 
-工具分为三个边界：
+工具被拆成三个边界：
 
-1. `ToolManifest`：版本、风险、副作用、幂等、能力、deadline、结果上限、取消与 replay 声明；
-2. `ToolImplementation`：输入校验与执行函数；
-3. `ToolGateway`：resolve、prepare、canonical fingerprint、deadline、取消和 `ToolOutcome` 规范化。
+1. `ToolManifest`：声明版本、风险、副作用、幂等、能力、deadline、结果上限、取消与 replay；
+2. `ToolImplementation`：保存输入校验与执行函数；
+3. `ToolGateway`：负责 resolve、prepare、canonical fingerprint、deadline、取消和 `ToolOutcome` 规范化。
 
 模型可请求明确版本；未指定版本时，只有注册表中恰好存在一个版本才允许自动选择。fingerprint 使用：
 
@@ -31,7 +31,7 @@ M0 的 Tool Registry 把名称、版本、副作用、校验和执行函数放�
 SHA256("tool-call:v1" + tool_id + version + canonical_json(args))
 ```
 
-工具执行后的失败统一返回 `ToolOutcome`，其中 `retryable` 表示故障是否可能消失，`safeToRetry` 表示重复执行是否安全。当前只有 `intrinsic` 工具可以标记 `safeToRetry: true`；`keyed` 工具必须等幂等键生成和持久化完成后才能升级。
+工具执行失败后统一返回 `ToolOutcome`。`retryable` 表示故障是否可能消失，`safeToRetry` 表示重复执行是否安全。当前只有 `intrinsic` 工具可以标记 `safeToRetry: true`。`keyed` 工具要等幂等键生成并持久化后，才能升级这个判断。
 
 ## Alternatives
 
@@ -53,7 +53,7 @@ SHA256("tool-call:v1" + tool_id + version + canonical_json(args))
 ### Negative
 
 - 工具定义比 M0 更冗长。
-- 当前只声明 `maxResultBytes`，尚未执行截断或 artifact 外置。
+- 结果边界增加了额外类型与依赖，具体设计记录在 ADR-004。
 - timeout 能停止 Harness 等待并传递取消信号，但不保证不合作的外部系统已经停止副作用。
 
 ### Risks and mitigations
@@ -63,10 +63,10 @@ SHA256("tool-call:v1" + tool_id + version + canonical_json(args))
 
 ## Validation
 
-- exact/unknown/ambiguous version 场景；
-- canonical argument ordering；
-- duplicate registration；
-- timeout、parent cancellation、thrown error 与 malformed result；
+- exact、unknown 与 ambiguous version 场景。
+- canonical argument ordering。
+- duplicate registration。
+- timeout、parent cancellation、thrown error 与 malformed result。
 - 原有 happy path、预算、Store 和 trace 不变量不回退。
 
 ## References
@@ -74,3 +74,4 @@ SHA256("tool-call:v1" + tool_id + version + canonical_json(args))
 - `04 工具编排与协议层`
 - `12 Capstone：构建 ClawLite#Tool executor`
 - GitHub Issue #2
+- `docs/adr/0004-bounded-redacted-tool-results.md`

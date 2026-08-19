@@ -218,7 +218,7 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
       name: prepared.manifest.id,
       version: prepared.manifest.version,
       fingerprint: prepared.fingerprint,
-      result: outcome.data,
+      result: outcome.result,
     });
     completedCallIds.add(decision.callId);
     observations.push({
@@ -226,7 +226,7 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
       name: prepared.manifest.id,
       version: prepared.manifest.version,
       fingerprint: prepared.fingerprint,
-      result: outcome.data,
+      result: outcome.result,
     });
     const committedEvents = await input.store.read(input.runId);
     await emit({

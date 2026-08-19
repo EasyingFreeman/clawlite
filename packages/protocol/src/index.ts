@@ -43,7 +43,7 @@ export interface ToolObservation {
   name: string;
   version: string;
   fingerprint: string;
-  result: unknown;
+  result: ToolResult;
 }
 
 export interface ModelInput {
@@ -96,10 +96,25 @@ export interface ToolOutcomeMeta {
   toolId: string;
   version: string;
   fingerprint: string;
+  resultBytes: number;
+  redactions: number;
 }
 
+export interface ArtifactReference {
+  kind: "artifact_reference";
+  id: string;
+  uri: string;
+  mediaType: "application/json";
+  sizeBytes: number;
+  sha256: string;
+}
+
+export type ToolResult<T = unknown> =
+  | { kind: "inline"; value: T }
+  | { kind: "artifact"; reference: ArtifactReference };
+
 export type ToolOutcome<T = unknown> =
-  | { ok: true; data: T; meta: ToolOutcomeMeta }
+  | { ok: true; result: ToolResult<T>; meta: ToolOutcomeMeta }
   | {
       ok: false;
       code: ToolOutcomeCode;
@@ -143,7 +158,7 @@ export type HarnessEvent =
       name: string;
       version: string;
       fingerprint: string;
-      result: unknown;
+      result: ToolResult;
     })
   | (EventBase & {
       type: "tool.failed";

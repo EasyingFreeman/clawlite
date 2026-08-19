@@ -1,14 +1,65 @@
-# ClawLite M0
+# ClawLite
 
-ClawLite M0 is the smallest deterministic Agent Harness described by the Obsidian learning path in `Agent Harness 工程`.
+ClawLite is a small, deterministic Agent Harness built alongside an Obsidian learning path. The repository is intentionally narrow: it tests runtime contracts before adding a real model or tools that can change the host system.
 
-It proves one loop:
+The current scenario runs this loop entirely offline:
 
 ```text
-Fake Model -> add(2, 3) -> observation(5) -> multiply(5, 4) -> final(20)
+Scripted Model -> add(2, 3) -> inline result(5)
+               -> multiply(5, 4) -> inline result(20)
+               -> final("20")
 ```
 
-## Commands
+The same loop also exercises event ordering, budgets, cancellation, versioned tool resolution, argument validation, timeouts, result redaction, and size-bounded observations.
+
+## Current status
+
+ClawLite currently provides:
+
+- A deterministic Agent Loop driven by a scripted model and fake clock.
+- Run budgets for steps, model calls, tool calls, and wall time.
+- A Store port that owns event sequence numbers, timestamps, and terminal-state protection.
+- A versioned Tool Registry with explicit handling for missing, ambiguous, and duplicate versions.
+- Canonical tool-call fingerprints derived from the tool id, version, and JSON arguments.
+- Structured tool outcomes for timeout, cancellation, invalid arguments, and internal failure.
+- A result boundary that validates JSON, redacts known credential shapes, and measures the redacted payload in UTF-8 bytes.
+- Inline envelopes for results within `maxResultBytes`.
+- Artifact references for oversized results, backed by an in-memory ArtifactStore in the current scenario.
+- A trace doctor that checks the event stream after a run.
+
+There are 20 automated tests. They run without network access or production credentials.
+
+## How a tool result crosses the boundary
+
+```text
+Tool implementation
+  -> JSON validation
+  -> ResultRedactor
+  -> canonical JSON and byte count
+  -> inline result OR ArtifactStore write
+  -> tool.completed event
+  -> model observation
+```
+
+Redaction happens before the size check and before data reaches either the event log or the model observation. If a result is too large, those consumers receive an `ArtifactReference` instead of the payload.
+
+This is a contract test, not a complete data-loss prevention system. The built-in redactor covers selected sensitive field names and credential-like strings. It does not replace policy checks, sandboxing, access control, or a production secret scanner.
+
+## Repository layout
+
+| Path | Responsibility |
+|---|---|
+| `packages/protocol` | Shared decisions, manifests, outcomes, result envelopes, events, errors, budgets, and ports |
+| `packages/core` | Agent Loop, scripted model, Store port, in-memory Store, and trace doctor |
+| `packages/tool-gateway` | Versioned registry, validation, fingerprints, deadlines, cancellation, result boundary, and arithmetic fixtures |
+| `apps/cli` | Demo and trace validation commands |
+| `scenarios` | Reproducible runtime fixtures |
+| `tests` | Contract, failure-injection, and end-to-end tests |
+| `docs/adr` | Architecture decisions and their validation evidence |
+
+## Run it locally
+
+The repository uses the pnpm version declared in `package.json`.
 
 ```bash
 pnpm install
@@ -17,14 +68,29 @@ pnpm demo
 pnpm trace:doctor
 ```
 
-## Boundaries
+`pnpm check` runs TypeScript checking, ESLint, and the full Vitest suite. `pnpm demo` prints the complete 11-event arithmetic trace. `pnpm trace:doctor` exits after validating the scenario trace.
 
-- `packages/protocol`: decisions, versioned tool manifests, outcomes, events, errors, budgets, and ports.
-- `packages/core`: deterministic loop, Fake Model, Store port, in-memory Store, and trace doctor.
-- `packages/tool-gateway`: versioned registry, validation, canonical fingerprints, deadlines, outcome normalization, and arithmetic fixtures.
-- `apps/cli`: one demo and one trace validation command.
-- `scenarios`: reproducible fixtures.
+## Contracts worth preserving
 
-## Explicit non-goals
+- The model proposes actions. It does not execute tools directly.
+- The Runtime never infers tool state from exception text.
+- Tool versions are resolved explicitly when more than one version exists.
+- Equivalent JSON arguments produce the same fingerprint.
+- Events and observations contain the same bounded, redacted result envelope.
+- Timeout retryability and side-effect safety remain separate decisions.
+- The Store, not the Runtime, assigns event ordering metadata.
 
-M0 has no real model, network access, shell tool, database, UI, sandbox, memory, approval flow, or multi-agent execution. Those capabilities are intentionally deferred until the loop invariants are stable.
+## Deliberate omissions
+
+ClawLite does not yet include a real model, Shell execution, filesystem tools, SQLite, durable artifacts, a policy or approval engine, a sandbox, memory, a user interface, or multi-agent execution.
+
+These omissions are part of the build order. The immediate next slice is a default-deny path through policy, approval, and sandbox ports. A later storage slice will add a durable RunStore with checkpoint and resume semantics. Tools with real side effects wait until the governance path can be tested.
+
+## Architecture decisions
+
+- [ADR-001: deterministic Fake Model](docs/adr/0001-m0-deterministic-loop.md)
+- [ADR-002: Store-owned event ordering](docs/adr/0002-store-owned-event-ordering.md)
+- [ADR-003: versioned Tool Gateway contracts](docs/adr/0003-versioned-tool-gateway-contracts.md)
+- [ADR-004: bounded and redacted tool results](docs/adr/0004-bounded-redacted-tool-results.md)
+
+Implementation progress and continuation notes are tracked in [GitHub Issue #2](https://github.com/EasyingFreeman/clawlite/issues/2). Development uses stacked draft pull requests so each contract change can be reviewed on top of its direct dependency.

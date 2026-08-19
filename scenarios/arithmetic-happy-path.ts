@@ -7,6 +7,10 @@ import {
   createMultiplyTool,
 } from "../packages/tool-gateway/src/arithmetic.ts";
 import { ToolRegistry } from "../packages/tool-gateway/src/registry.ts";
+import {
+  InMemoryArtifactStore,
+  JsonResultRedactor,
+} from "../packages/tool-gateway/src/result-boundary.ts";
 
 export function arithmeticScenario(
   overrides: Partial<Pick<PreparedRun, "budget" | "signal">> = {},
@@ -22,7 +26,10 @@ export function arithmeticScenario(
       { kind: "tool_call", callId: "c2", name: "multiply", args: { a: 5, b: 4 } },
       { kind: "final", text: "20" },
     ]),
-    toolGateway: new ToolGateway(registry),
+    toolGateway: new ToolGateway(registry, {
+      artifactStore: new InMemoryArtifactStore(),
+      redactor: new JsonResultRedactor(),
+    }),
     budget: {
       maxSteps: 8,
       maxModelCalls: 8,
