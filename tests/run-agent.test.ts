@@ -6,8 +6,10 @@ import { InMemoryRunStore } from "../packages/core/src/store.ts";
 import { assertValidTrace, diagnoseTrace } from "../packages/core/src/trace-doctor.ts";
 import type {
   ModelDecision,
+  ToolContext,
   ToolDefinition,
   ToolManifest,
+  ToolOutcome,
 } from "../packages/protocol/src/index.ts";
 import { HarnessError } from "../packages/protocol/src/index.ts";
 import {
@@ -15,6 +17,15 @@ import {
   createMultiplyTool,
 } from "../packages/tool-gateway/src/arithmetic.ts";
 import { ToolGateway } from "../packages/tool-gateway/src/gateway.ts";
+import type {
+  ToolGatewayDependencies,
+  ToolProposal,
+} from "../packages/tool-gateway/src/gateway.ts";
+import {
+  DenyAllApproval,
+  DenyAllPolicy,
+  DenyAllSandbox,
+} from "../packages/tool-gateway/src/governance.ts";
 import { ToolRegistry } from "../packages/tool-gateway/src/registry.ts";
 import {
   InMemoryArtifactStore,
@@ -25,6 +36,12 @@ import type {
   ResultRedactor,
 } from "../packages/tool-gateway/src/result-boundary.ts";
 import { arithmeticScenario } from "../scenarios/arithmetic-happy-path.ts";
+import { createDeterministicTestGovernance } from "../scenarios/deterministic-test-governance.ts";
+
+type GovernanceDependencies = Pick<
+  ToolGatewayDependencies,
+  "policy" | "approval" | "sandbox"
+>;
 
 function manifest(
   id: string,
@@ -51,6 +68,9 @@ function gatewayWithBoundary(
   definitions: readonly ToolDefinition[],
   artifactStore: ArtifactStore = new InMemoryArtifactStore(),
   redactor: ResultRedactor = new JsonResultRedactor(),
+  governance: GovernanceDependencies = createDeterministicTestGovernance(
+    definitions.map((definition) => definition.manifest),
+  ),
 ): ToolGateway {
   const registry = new ToolRegistry();
   for (const definition of definitions) {
@@ -59,11 +79,25 @@ function gatewayWithBoundary(
   return new ToolGateway(registry, {
     artifactStore,
     redactor,
+    ...governance,
   });
 }
 
 function gateway(...definitions: ToolDefinition[]): ToolGateway {
   return gatewayWithBoundary(definitions);
+}
+
+async function executeTool(
+  toolGateway: ToolGateway,
+  proposal: ToolProposal,
+  context: ToolContext,
+): Promise<ToolOutcome> {
+  const prepared = toolGateway.prepare(proposal);
+  const authorization = await toolGateway.authorize(prepared, context);
+  if (!authorization.ok) {
+    throw new Error(`Expected authorization; received ${authorization.code}`);
+  }
+  return toolGateway.execute(authorization.call, context);
 }
 
 function preparedRun(
@@ -377,8 +411,7 @@ describe("runAgent", () => {
       },
     };
     const toolGateway = gateway(slow);
-    const prepared = toolGateway.prepare({ name: "slow", args: {} });
-    const outcome = await toolGateway.execute(prepared, {
+    const outcome = await executeTool(toolGateway, { name: "slow", args: {} }, {
       runId: "timeout",
       callId: "c1",
       signal: new AbortController().signal,
@@ -439,8 +472,7 @@ describe("runAgent", () => {
       },
     };
     const toolGateway = gateway(malformed);
-    const prepared = toolGateway.prepare({ name: "malformed", args: {} });
-    const outcome = await toolGateway.execute(prepared, {
+    const outcome = await executeTool(toolGateway, { name: "malformed", args: {} }, {
       runId: "malformed",
       callId: "c1",
       signal: new AbortController().signal,
@@ -463,8 +495,7 @@ describe("runAgent", () => {
       },
     };
     const toolGateway = gateway(secretTool);
-    const prepared = toolGateway.prepare({ name: "credentials", args: {} });
-    const outcome = await toolGateway.execute(prepared, {
+    const outcome = await executeTool(toolGateway, { name: "credentials", args: {} }, {
       runId: "redacted-inline",
       callId: "c1",
       signal: new AbortController().signal,
@@ -554,14 +585,262 @@ describe("runAgent", () => {
       },
     };
     const toolGateway = gatewayWithBoundary([largeTool], artifactStore);
-    const prepared = toolGateway.prepare({ name: "large", args: {} });
-    const outcome = await toolGateway.execute(prepared, {
+    const outcome = await executeTool(toolGateway, { name: "large", args: {} }, {
       runId: "artifact-failure",
       callId: "c1",
       signal: new AbortController().signal,
     });
 
     expect(outcome).toMatchObject({ ok: false, code: "internal" });
+  });
+
+  it("fails closed when all governance ports use deny-all adapters", async () => {
+    const add = createAddTool();
+    const execute = vi.fn(add.implementation.execute);
+    const guardedAdd: ToolDefinition = {
+      manifest: add.manifest,
+      implementation: { ...add.implementation, execute },
+    };
+    const toolGateway = gatewayWithBoundary(
+      [guardedAdd],
+      new InMemoryArtifactStore(),
+      new JsonResultRedactor(),
+      {
+        policy: new DenyAllPolicy(),
+        approval: new DenyAllApproval(),
+        sandbox: new DenyAllSandbox(),
+      },
+    );
+    const result = await runAgent(
+      preparedRun(
+        "default-deny",
+        [{ kind: "tool_call", callId: "c1", name: "add", args: { a: 2, b: 3 } }],
+        toolGateway,
+      ),
+    );
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("policy_denied");
+    expect(result.metrics.toolCalls).toBe(0);
+    expect(execute).not.toHaveBeenCalled();
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.rejected",
+        name: "add",
+        version: "1.0.0",
+        fingerprint: expect.stringMatching(/^sha256:/),
+        error: "policy_denied",
+      }),
+    );
+    expect(result.events.some((event) => event.type === "tool.started")).toBe(false);
+    expect(() => assertValidTrace(result.events)).not.toThrow();
+  });
+
+  it("requires an explicit approval before preparing the sandbox", async () => {
+    const add = createAddTool();
+    const sandboxPrepare = vi.fn(async () => ({
+      kind: "denied" as const,
+      reason: "Sandbox should not be reached",
+    }));
+    const toolGateway = gatewayWithBoundary(
+      [add],
+      new InMemoryArtifactStore(),
+      new JsonResultRedactor(),
+      {
+        policy: {
+          async evaluate() {
+            return { kind: "require_approval", reason: "Operator review" };
+          },
+        },
+        approval: new DenyAllApproval(),
+        sandbox: { prepare: sandboxPrepare },
+      },
+    );
+    const result = await runAgent(
+      preparedRun(
+        "approval-denied",
+        [{ kind: "tool_call", callId: "c1", name: "add", args: { a: 2, b: 3 } }],
+        toolGateway,
+      ),
+    );
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("approval_denied");
+    expect(result.metrics.toolCalls).toBe(0);
+    expect(sandboxPrepare).not.toHaveBeenCalled();
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.rejected",
+        error: "approval_denied",
+      }),
+    );
+  });
+
+  it("executes only after policy, approval, and sandbox all permit the call", async () => {
+    const add = createAddTool();
+    const testGovernance = createDeterministicTestGovernance([add.manifest]);
+    const approval = vi.fn(async () => ({
+      kind: "approved" as const,
+      approvalId: "approval-1",
+    }));
+    const toolGateway = gatewayWithBoundary(
+      [add],
+      new InMemoryArtifactStore(),
+      new JsonResultRedactor(),
+      {
+        ...testGovernance,
+        policy: {
+          async evaluate() {
+            return { kind: "require_approval", reason: "Operator review" };
+          },
+        },
+        approval: { requestApproval: approval },
+      },
+    );
+    const result = await runAgent(
+      preparedRun(
+        "approval-granted",
+        [
+          { kind: "tool_call", callId: "c1", name: "add", args: { a: 2, b: 3 } },
+          { kind: "final", text: "5" },
+        ],
+        toolGateway,
+      ),
+    );
+
+    expect(result.status).toBe("succeeded");
+    expect(result.output).toBe("5");
+    expect(result.metrics.toolCalls).toBe(1);
+    expect(approval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runId: "approval-granted",
+        callId: "c1",
+        reason: "Operator review",
+      }),
+    );
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.started",
+        approvalId: "approval-1",
+      }),
+    );
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.completed",
+        result: { kind: "inline", value: 5 },
+      }),
+    );
+  });
+
+  it("rejects the call when sandbox preparation is denied", async () => {
+    const add = createAddTool();
+    const execute = vi.fn(add.implementation.execute);
+    const guardedAdd: ToolDefinition = {
+      manifest: add.manifest,
+      implementation: { ...add.implementation, execute },
+    };
+    const toolGateway = gatewayWithBoundary(
+      [guardedAdd],
+      new InMemoryArtifactStore(),
+      new JsonResultRedactor(),
+      {
+        policy: {
+          async evaluate() {
+            return { kind: "allow" };
+          },
+        },
+        approval: new DenyAllApproval(),
+        sandbox: new DenyAllSandbox(),
+      },
+    );
+    const result = await runAgent(
+      preparedRun(
+        "sandbox-denied",
+        [{ kind: "tool_call", callId: "c1", name: "add", args: { a: 2, b: 3 } }],
+        toolGateway,
+      ),
+    );
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("sandbox_denied");
+    expect(result.metrics.toolCalls).toBe(0);
+    expect(execute).not.toHaveBeenCalled();
+    expect(result.events).toContainEqual(
+      expect.objectContaining({
+        type: "tool.rejected",
+        error: "sandbox_denied",
+      }),
+    );
+  });
+
+  it("fails closed when a policy port returns an invalid decision", async () => {
+    const add = createAddTool();
+    const execute = vi.fn(add.implementation.execute);
+    const guardedAdd: ToolDefinition = {
+      manifest: add.manifest,
+      implementation: { ...add.implementation, execute },
+    };
+    const toolGateway = gatewayWithBoundary(
+      [guardedAdd],
+      new InMemoryArtifactStore(),
+      new JsonResultRedactor(),
+      {
+        policy: {
+          async evaluate() {
+            return null as never;
+          },
+        },
+        approval: new DenyAllApproval(),
+        sandbox: new DenyAllSandbox(),
+      },
+    );
+    const result = await runAgent(
+      preparedRun(
+        "invalid-policy-decision",
+        [{ kind: "tool_call", callId: "c1", name: "add", args: { a: 2, b: 3 } }],
+        toolGateway,
+      ),
+    );
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("policy_denied");
+    expect(result.metrics.toolCalls).toBe(0);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when a policy port throws", async () => {
+    const add = createAddTool();
+    const execute = vi.fn(add.implementation.execute);
+    const guardedAdd: ToolDefinition = {
+      manifest: add.manifest,
+      implementation: { ...add.implementation, execute },
+    };
+    const toolGateway = gatewayWithBoundary(
+      [guardedAdd],
+      new InMemoryArtifactStore(),
+      new JsonResultRedactor(),
+      {
+        policy: {
+          async evaluate() {
+            throw new Error("Injected policy failure");
+          },
+        },
+        approval: new DenyAllApproval(),
+        sandbox: new DenyAllSandbox(),
+      },
+    );
+    const result = await runAgent(
+      preparedRun(
+        "policy-failure",
+        [{ kind: "tool_call", callId: "c1", name: "add", args: { a: 2, b: 3 } }],
+        toolGateway,
+      ),
+    );
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe("policy_denied");
+    expect(result.metrics.toolCalls).toBe(0);
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it("lets the Store own sequence assignment and terminal protection", async () => {

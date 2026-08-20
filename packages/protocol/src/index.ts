@@ -2,10 +2,13 @@ export type RunStatus = "succeeded" | "failed" | "cancelled" | "suspended";
 
 export type ErrorCode =
   | "aborted"
+  | "approval_denied"
   | "budget_exceeded"
   | "duplicate_call_id"
   | "duplicate_tool_registration"
   | "invalid_tool_arguments"
+  | "policy_denied"
+  | "sandbox_denied"
   | "store_invariant_violation"
   | "tool_failed"
   | "tool_timeout"
@@ -151,6 +154,7 @@ export type HarnessEvent =
       name: string;
       version: string;
       fingerprint: string;
+      approvalId?: string;
     })
   | (EventBase & {
       type: "tool.completed";
@@ -180,6 +184,7 @@ export type HarnessEvent =
       callId: string;
       name: string;
       version?: string;
+      fingerprint?: string;
       error: ErrorCode;
     })
   | (EventBase & { type: "checkpoint.saved"; committedSequence: number })

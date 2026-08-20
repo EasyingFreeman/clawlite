@@ -11,6 +11,7 @@ import {
   InMemoryArtifactStore,
   JsonResultRedactor,
 } from "../packages/tool-gateway/src/result-boundary.ts";
+import { createDeterministicTestGovernance } from "./deterministic-test-governance.ts";
 
 export function arithmeticScenario(
   overrides: Partial<Pick<PreparedRun, "budget" | "signal">> = {},
@@ -29,6 +30,10 @@ export function arithmeticScenario(
     toolGateway: new ToolGateway(registry, {
       artifactStore: new InMemoryArtifactStore(),
       redactor: new JsonResultRedactor(),
+      ...createDeterministicTestGovernance([
+        { id: "add", version: "1.0.0" },
+        { id: "multiply", version: "1.0.0" },
+      ]),
     }),
     budget: {
       maxSteps: 8,
