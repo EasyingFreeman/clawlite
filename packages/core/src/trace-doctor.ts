@@ -53,10 +53,17 @@ export function diagnoseTrace(events: readonly HarnessEvent[]): TraceDiagnosis {
   }
 
   for (const event of events) {
-    if (event.type === "checkpoint.saved" && event.committedSequence > event.sequence - 1) {
-      problems.push(
-        `checkpoint ${event.sequence} points past the last committed event (${event.committedSequence})`,
-      );
+    if (event.type === "checkpoint.saved") {
+      if (event.committedSequence !== event.sequence - 1) {
+        problems.push(
+          `checkpoint ${event.sequence} must commit sequence ${event.sequence - 1}; found ${event.committedSequence}`,
+        );
+      }
+      if (events[event.sequence - 2]?.type !== "tool.completed") {
+        problems.push(
+          `checkpoint ${event.sequence} must immediately follow tool.completed`,
+        );
+      }
     }
   }
 
