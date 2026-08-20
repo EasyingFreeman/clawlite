@@ -3,6 +3,7 @@ import { FakeClock, ScriptedModel } from "../packages/core/src/fakes.ts";
 import type { PreparedRun } from "../packages/core/src/run-agent.ts";
 import { runAgent } from "../packages/core/src/run-agent.ts";
 import { InMemoryRunStore } from "../packages/core/src/store.ts";
+import type { RunCheckpointState } from "../packages/core/src/store.ts";
 import { assertValidTrace, diagnoseTrace } from "../packages/core/src/trace-doctor.ts";
 import type {
   ModelDecision,
@@ -863,6 +864,151 @@ describe("runAgent", () => {
     ).rejects.toMatchObject({ code: "store_invariant_violation" });
     const events = await store.read("store-invariants");
     expect(events.map((event) => event.sequence)).toEqual([1, 2]);
+  });
+
+  it("loads the latest checkpoint together with the complete event stream", async () => {
+    const scenario = arithmeticScenario();
+    const result = await runAgent(scenario);
+    const loaded = await scenario.store.load(result.runId);
+
+    expect(loaded).toBeDefined();
+    expect(loaded?.events).toEqual(result.events);
+    expect(loaded?.checkpoint).toEqual({
+      schemaVersion: 1,
+      committedSequence: 8,
+      completedCallIds: ["c1", "c2"],
+      metrics: { steps: 2, modelCalls: 2, toolCalls: 2 },
+      observations: [
+        expect.objectContaining({
+          callId: "c1",
+          name: "add",
+          result: { kind: "inline", value: 5 },
+        }),
+        expect.objectContaining({
+          callId: "c2",
+          name: "multiply",
+          result: { kind: "inline", value: 20 },
+        }),
+      ],
+    });
+  });
+
+  it("returns isolated snapshots from load", async () => {
+    const scenario = arithmeticScenario();
+    await runAgent(scenario);
+    const first = await scenario.store.load("arithmetic-happy-path");
+    if (first?.checkpoint === undefined) {
+      throw new Error("Expected a stored checkpoint");
+    }
+
+    (first.events as unknown[]).pop();
+    (first.checkpoint.completedCallIds as string[]).push("tampered");
+    first.checkpoint.metrics.toolCalls = 99;
+
+    const second = await scenario.store.load("arithmetic-happy-path");
+    expect(second?.events).toHaveLength(11);
+    expect(second?.checkpoint?.completedCallIds).toEqual(["c1", "c2"]);
+    expect(second?.checkpoint?.metrics.toolCalls).toBe(2);
+  });
+
+  it("returns undefined when loading an unknown run", async () => {
+    const store = new InMemoryRunStore(new FakeClock());
+
+    await expect(store.load("missing")).resolves.toBeUndefined();
+  });
+
+  it("rejects a checkpoint that does not follow tool.completed", async () => {
+    const store = new InMemoryRunStore(new FakeClock());
+    await store.append("unsafe-checkpoint", {
+      type: "run.started",
+      runId: "unsafe-checkpoint",
+    });
+    const emptyState: RunCheckpointState = {
+      schemaVersion: 1,
+      completedCallIds: [],
+      observations: [],
+      metrics: { steps: 0, modelCalls: 0, toolCalls: 0 },
+    };
+
+    await expect(
+      store.saveCheckpoint("unsafe-checkpoint", emptyState),
+    ).rejects.toMatchObject({ code: "store_invariant_violation" });
+  });
+
+  it("rejects checkpoint events appended without checkpoint state", async () => {
+    const store = new InMemoryRunStore(new FakeClock());
+    await store.append("direct-checkpoint", {
+      type: "run.started",
+      runId: "direct-checkpoint",
+    });
+
+    await expect(
+      store.append("direct-checkpoint", {
+        type: "checkpoint.saved",
+        committedSequence: 1,
+      }),
+    ).rejects.toMatchObject({ code: "store_invariant_violation" });
+  });
+
+  it("rejects checkpoint state that does not match the latest tool result", async () => {
+    const store = new InMemoryRunStore(new FakeClock());
+    const fingerprint = `sha256:${"a".repeat(64)}`;
+    await store.append("checkpoint-mismatch", {
+      type: "run.started",
+      runId: "checkpoint-mismatch",
+    });
+    await store.append("checkpoint-mismatch", {
+      type: "tool.started",
+      callId: "c1",
+      name: "add",
+      version: "1.0.0",
+      fingerprint,
+    });
+    await store.append("checkpoint-mismatch", {
+      type: "tool.completed",
+      callId: "c1",
+      name: "add",
+      version: "1.0.0",
+      fingerprint,
+      result: { kind: "inline", value: 5 },
+    });
+    const invalidState: RunCheckpointState = {
+      schemaVersion: 1,
+      completedCallIds: ["c1"],
+      metrics: { steps: 1, modelCalls: 1, toolCalls: 1 },
+      observations: [
+        {
+          callId: "c1",
+          name: "add",
+          version: "1.0.0",
+          fingerprint,
+          result: { kind: "inline", value: 6 },
+        },
+      ],
+    };
+
+    await expect(
+      store.saveCheckpoint("checkpoint-mismatch", invalidState),
+    ).rejects.toMatchObject({ code: "store_invariant_violation" });
+    expect(await store.read("checkpoint-mismatch")).toHaveLength(3);
+  });
+
+  it("detects a checkpoint that does not commit the preceding event", async () => {
+    const scenario = arithmeticScenario();
+    const result = await runAgent(scenario);
+    const events = structuredClone(result.events);
+    const checkpoint = events.find(
+      (event) => event.type === "checkpoint.saved",
+    );
+    if (checkpoint?.type !== "checkpoint.saved") {
+      throw new Error("Expected a checkpoint event");
+    }
+    checkpoint.committedSequence -= 1;
+
+    expect(diagnoseTrace(events)).toMatchObject({
+      ok: false,
+      problems: [expect.stringContaining("must commit sequence")],
+    });
   });
 
   it("detects malformed traces", () => {

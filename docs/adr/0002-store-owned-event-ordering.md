@@ -25,6 +25,8 @@ M0 的 Runtime 直接在局部数组里分配事件序号。这样虽然可以�
 interface RunStore {
   append(runId: string, event: HarnessEventInput): Promise<HarnessEvent>;
   read(runId: string): Promise<readonly HarnessEvent[]>;
+  saveCheckpoint(runId: string, state: RunCheckpointState): Promise<RunCheckpoint>;
+  load(runId: string): Promise<LoadedRun | undefined>;
 }
 ```
 
@@ -49,7 +51,7 @@ interface RunStore {
 ### Negative
 
 - 所有事件写入变为异步。
-- 当前 port 还没有 checkpoint state、lease 与 fence。
+- 当前 port 已有 checkpoint state，但还没有 lease、fence 或持久化适配器。
 
 ### Risks and mitigations
 
@@ -65,3 +67,4 @@ interface RunStore {
 
 - `03 Harness Runtime MVP：最小可运行内核`
 - `12 Capstone：构建 ClawLite#Store`
+- `docs/adr/0006-checkpoint-state-and-load.md`

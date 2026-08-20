@@ -253,10 +253,11 @@ export async function runAgent(input: PreparedRun): Promise<RunResult> {
       fingerprint: prepared.fingerprint,
       result: outcome.result,
     });
-    const committedEvents = await input.store.read(input.runId);
-    await emit({
-      type: "checkpoint.saved",
-      committedSequence: committedEvents.length,
+    await input.store.saveCheckpoint(input.runId, {
+      schemaVersion: 1,
+      observations,
+      completedCallIds: [...completedCallIds],
+      metrics,
     });
   }
 }
